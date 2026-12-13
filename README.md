@@ -5,7 +5,7 @@ Adds **Unzip** to the right-click menu for one local ZIP. It extracts beside the
 ## Requirements
 
 - Dolphin with KDE Frameworks 5.85 or newer (including KDE Frameworks 6).
-- Python 3 on Linux. A ZIP utility is not required.
+- Python 3.8 or newer on Linux. A ZIP utility is not required.
 - Optional: `notify-send` and an active desktop notification service for success/error messages.
 
 ## Install

@@ -50,33 +50,38 @@ def publish_noreplace(source,target):
     # Atomic rename on Linux without replacing an existing destination.
     libc=ctypes.CDLL(None,use_errno=True)
     rename=getattr(libc,"renameat2",None)
-    if rename is None:
-        raise OSError("This system doesn’t support safe ZIP publication.")
-    rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
-    rename.restype=ctypes.c_int
-    if rename(-100,os.fsencode(source),-100,os.fsencode(target),1):
+    if rename is not None:
+        rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+        rename.restype=ctypes.c_int
+        if not rename(-100,os.fsencode(source),-100,os.fsencode(target),1):
+            return
         err=ctypes.get_errno()
         if err not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
             raise OSError(err,os.strerror(err),str(target))
-        # On filesystems that lack atomic no-replace rename, reserve a new
-        # directory exclusively, then move in only the already verified entries.
-        target.mkdir(mode=0o700)
-        ident=target.stat()
-        moved=[]
+
+    # Some libc/runtime and filesystem combinations lack renameat2 support.
+    # Reserve a fresh directory, then move in only the verified entries.
+    target.mkdir(mode=0o700)
+    ident=target.stat()
+    moved=[]
+    try:
+        for child in source.iterdir():
+            child.rename(target/child.name)
+            moved.append(child.name)
+    except BaseException as error:
         try:
-            for child in source.iterdir():
-                child.rename(target/child.name)
-                moved.append(child.name)
-        except BaseException:
-            try:
-                current=target.lstat()
-                if (current.st_dev,current.st_ino)==(ident.st_dev,ident.st_ino):
-                    for name in reversed(moved):
-                        (target/name).rename(source/name)
-                    target.rmdir()
-            except OSError:
-                pass
-            raise
+            current=target.lstat()
+            if (current.st_dev,current.st_ino)==(ident.st_dev,ident.st_ino):
+                for name in reversed(moved):
+                    (target/name).rename(source/name)
+                target.rmdir()
+        except OSError:
+            pass
+        if isinstance(error, FileExistsError):
+            # The root was already reserved; this is a move failure inside it,
+            # not a reason to retry with another output name.
+            raise OSError("Could not publish the extracted files.") from error
+        raise
 
 
 def output_name(parent, stem, suffix):
