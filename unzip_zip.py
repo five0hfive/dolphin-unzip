@@ -70,6 +70,25 @@ def publish_noreplace(source,target):
             raise
 
 
+def output_name(parent, stem, suffix):
+    """Fit the full name in this filesystem's byte limit."""
+    try:
+        limit = os.pathconf(parent, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        limit = 255
+    if limit <= 0:
+        limit = 255
+    available = limit - len(os.fsencode(suffix))
+    if available < 1:
+        raise OSError("The destination filename limit is too small.")
+    # Truncate at a Python character boundary, including UTF-8/surrogateescape.
+    while stem and len(os.fsencode(stem)) > available:
+        stem = stem[:-1]
+    if not stem or stem + suffix in (".", ".."):
+        stem = "file"[:available]
+    return stem + suffix
+
+
 def unpack(source):
     source=Path(os.path.abspath(source))
     if not stat.S_ISREG(source.stat().st_mode):
@@ -100,7 +119,8 @@ def unpack(source):
                 if count!=item.file_size:
                     raise ValueError("ZIP did not match its declared size.")
             for i in range(1,1000):
-                out=parent/(stem if i==1 else f"{stem} ({i})")
+                suffix = "" if i == 1 else f" ({i})"
+                out = parent / output_name(parent, stem, suffix)
                 try:
                     publish_noreplace(stage,out)
                 except FileExistsError:

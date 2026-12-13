@@ -49,9 +49,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "uninstall"))
     args = parser.parse_args()
-    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    base = Path(os.environ.get("XDG_DATA_HOME", ""))
     if not base.is_absolute():
-        parser.error("XDG_DATA_HOME must be an absolute path.")
+        base = Path.home() / ".local/share"
     app = base / APP
     script = app / SCRIPT
     menu = base / "kio/servicemenus" / (APP + ".desktop")
