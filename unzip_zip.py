@@ -58,15 +58,24 @@ def publish_noreplace(source,target):
         err=ctypes.get_errno()
         if err not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
             raise OSError(err,os.strerror(err),str(target))
-        # Some FUSE/NTFS mounts cannot do renameat2 with RENAME_NOREPLACE.
-        # Atomically reserve a previously unused name, then replace only our
-        # own empty directory. A nonempty directory cannot be replaced.
+        # On filesystems that lack atomic no-replace rename, reserve a new
+        # directory exclusively, then move in only the already verified entries.
         target.mkdir(mode=0o700)
+        ident=target.stat()
+        moved=[]
         try:
-            os.rename(source,target)
+            for child in source.iterdir():
+                child.rename(target/child.name)
+                moved.append(child.name)
         except BaseException:
-            try: target.rmdir()
-            except OSError: pass
+            try:
+                current=target.lstat()
+                if (current.st_dev,current.st_ino)==(ident.st_dev,ident.st_ino):
+                    for name in reversed(moved):
+                        (target/name).rename(source/name)
+                    target.rmdir()
+            except OSError:
+                pass
             raise
 
 
@@ -94,7 +103,7 @@ def unpack(source):
     if not stat.S_ISREG(source.stat().st_mode):
         raise ValueError("Select one local ZIP file.")
     parent=source.parent
-    stem=source.stem[:160] or "Unzipped"
+    stem=source.stem.rstrip() or "Unzipped"
     with zipfile.ZipFile(source) as archive:
         files=plan(archive)
         total=sum(i.file_size for i,_,folder in files if not folder)
