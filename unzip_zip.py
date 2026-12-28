@@ -1,15 +1,37 @@
 #!/usr/bin/env python3
 """Extract a ZIP to a unique sibling folder, rejecting unsafe entries."""
+import copy
 import ctypes
 import errno
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
+
+DECOMPRESSION_ERRORS = (EOFError, zipfile.BadZipFile)
+try:
+    import lzma
+except ImportError:
+    pass
+else:
+    DECOMPRESSION_ERRORS += (lzma.LZMAError,)
+try:
+    import zlib
+except ImportError:
+    pass
+else:
+    DECOMPRESSION_ERRORS += (zlib.error,)
+try:
+    from compression.zstd import ZstdError
+except ImportError:
+    pass
+else:
+    DECOMPRESSION_ERRORS += (ZstdError,)
 
 
 def plan(archive):
@@ -31,6 +53,8 @@ def plan(archive):
         if mode not in (0,stat.S_IFREG,stat.S_IFDIR) or (item.flag_bits&1):
             raise ValueError("ZIP contains links, special files, or encrypted entries. Nothing was extracted.")
         is_dir=item.is_dir() or mode==stat.S_IFDIR
+        if is_dir and item.file_size:
+            raise ValueError("ZIP contains data in a directory entry. Nothing was extracted.")
         for n in range(1,len(parts)+1):
             target=parts[:n]
             key=tuple(p.casefold() for p in target)
@@ -44,6 +68,71 @@ def plan(archive):
     if not out:
         raise ValueError("This ZIP is empty.")
     return out
+
+
+def validate_local_header(source, item):
+    """Reject conflicting local-header/central-directory metadata."""
+    source.seek(item.header_offset)
+    header = source.read(30)
+    if len(header) != 30:
+        raise ValueError("ZIP contains inconsistent entry metadata. Nothing was extracted.")
+    sig, _, flags, method, _, _, crc, packed, unpacked, name_len, extra_len = struct.unpack(
+        "<4s5H3I2H", header
+    )
+    def invalid():
+        raise ValueError("ZIP contains inconsistent entry metadata. Nothing was extracted.")
+    if sig != b"PK\x03\x04" or method != item.compress_type or (flags ^ item.flag_bits) & 0x49:
+        invalid()
+
+    # With a data descriptor, CRC and sizes are stored after the compressed data.
+    # Allow either descriptor width, with or without the optional signature.
+    if flags & 8:
+        source.seek(item.header_offset + 30 + name_len + extra_len + item.compress_size)
+        descriptor = source.read(24)
+        offsets = (0, 4) if descriptor.startswith(b"PK\x07\x08") else (0,)
+        values = (item.CRC, item.compress_size, item.file_size)
+        for offset in offsets:
+            for fmt in ("<III", "<IQQ"):
+                if len(descriptor) - offset >= struct.calcsize(fmt):
+                    if struct.unpack_from(fmt, descriptor, offset) == values:
+                        return
+        invalid()
+
+    # Local ZIP64 sizes are stored in the ZIP64 extra field, in sentinel order.
+    if packed == 0xFFFFFFFF or unpacked == 0xFFFFFFFF:
+        source.seek(item.header_offset + 30 + name_len)
+        extra = source.read(extra_len)
+        offset = 0
+        while offset + 4 <= len(extra):
+            tag, length = struct.unpack_from("<HH", extra, offset)
+            offset += 4
+            if offset + length > len(extra):
+                invalid()
+            if tag == 1:
+                data = extra[offset:offset + length]
+                index = 0
+                if unpacked == 0xFFFFFFFF:
+                    if len(data) < index + 8:
+                        invalid()
+                    unpacked = struct.unpack_from("<Q", data, index)[0]
+                    index += 8
+                if packed == 0xFFFFFFFF:
+                    if len(data) < index + 8:
+                        invalid()
+                    packed = struct.unpack_from("<Q", data, index)[0]
+                break
+            offset += length
+    if (crc, packed, unpacked) != (item.CRC, item.compress_size, item.file_size):
+        invalid()
+
+
+def checked_member(archive, item):
+    # ZipExtFile normally stops at the declared uncompressed size, potentially
+    # discarding hidden data without detecting the overrun. Request one extra
+    # byte while retaining the original CRC, then enforce the original size.
+    probe = copy.copy(item)
+    probe.file_size += 1
+    return archive.open(probe)
 
 
 def publish_noreplace(source,target):
@@ -109,8 +198,10 @@ def unpack(source):
         raise ValueError("Select one local ZIP file.")
     parent=source.parent
     stem=source.stem.rstrip() or "Unzipped"
-    with zipfile.ZipFile(source) as archive:
+    with source.open("rb") as source_file, zipfile.ZipFile(source_file) as archive:
         files=plan(archive)
+        for item, _, _ in files:
+            validate_local_header(source_file, item)
         total=sum(i.file_size for i,_,folder in files if not folder)
         if total + 8*1024**2 > shutil.disk_usage(parent).free:
             raise OSError("Not enough free space to extract this ZIP here.")
@@ -120,16 +211,25 @@ def unpack(source):
             for item,parts,folder in files:
                 target=stage.joinpath(*parts)
                 if folder:
+                    try:
+                        with checked_member(archive, item) as compressed:
+                            if compressed.read(1):
+                                raise ValueError("ZIP contains data in a directory entry. Nothing was extracted.")
+                    except DECOMPRESSION_ERRORS as err:
+                        raise ValueError("ZIP contains damaged compressed data. Nothing was extracted.") from err
                     target.mkdir(parents=True,exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True,exist_ok=True)
                 count=0
-                with archive.open(item) as compressed,target.open("xb") as out:
-                    while block:=compressed.read(1024**2):
-                        count+=len(block)
-                        if count>item.file_size:
-                            raise ValueError("ZIP expanded beyond its declared size.")
-                        out.write(block)
+                try:
+                    with checked_member(archive,item) as compressed,target.open("xb") as out:
+                        while block:=compressed.read(1024**2):
+                            count+=len(block)
+                            if count>item.file_size:
+                                raise ValueError("ZIP expanded beyond its declared size.")
+                            out.write(block)
+                except DECOMPRESSION_ERRORS as err:
+                    raise ValueError("ZIP contains damaged compressed data. Nothing was extracted.") from err
                 if count!=item.file_size:
                     raise ValueError("ZIP did not match its declared size.")
             for i in range(1,1000):
